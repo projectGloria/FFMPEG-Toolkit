@@ -1,7 +1,7 @@
 id = "FFMPEG-Toolkit"
 name = "FFMPEG-Toolkit"
 version = "0.2.1"
-main_exe = "ffmpeg-toolkit.exe"
+main_exe = "FFMPEG-Toolkit.exe"
 icon = "src-tauri/icons/icon.ico"
 accent = "#A855F7"
 description = "Windows Explorer context-menu manager and sequential job queue for user-defined FFmpeg commands."
