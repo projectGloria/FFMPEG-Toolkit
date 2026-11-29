@@ -1,6 +1,6 @@
 id = "FFMPEG-Toolkit"
 name = "FFMPEG-Toolkit"
-version = "0.2.0"
+version = "0.2.1"
 main_exe = "ffmpeg-toolkit.exe"
 icon = "src-tauri/icons/icon.ico"
 accent = "#A855F7"
