@@ -29,7 +29,7 @@ export const QueuePage: React.FC<Props> = ({ jobs, missingFfmpegError, onGoToFfm
           </Button>
         }
       />
-      <div className="flex-1 space-y-4 overflow-y-auto px-6 py-5">
+      <div className="scroll-pane flex-1 space-y-4 px-6 py-5">
         {missingFfmpegError && (
           <div className="flex items-center justify-between gap-3 rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[13px] text-rose-200">
             <span className="flex items-center gap-2">

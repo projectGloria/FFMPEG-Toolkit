@@ -1,13 +1,31 @@
+//! Finding ffmpeg/ffprobe/winget, describing what was found, and the WinGet
+//! install. Executables are only ever launched by absolute path: a bare name
+//! would let Windows pick up an `ffmpeg.exe` from the current folder, which for
+//! an Explorer launch is the folder of the user's media files.
+
+use crate::actions::{exit_if_unused, set_missing_ffmpeg_alert};
 use crate::settings::load_settings;
-use serde::{Deserialize, Serialize};
+use crate::storage::lock;
+use serde::Serialize;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Mutex;
+use std::time::Duration;
 use tauri::{AppHandle, Emitter};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 
 pub const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A healthy `-version` answers in milliseconds; this only catches a hung exe.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// WinGet's APPINSTALLER_CLI_ERROR_UPDATE_NOT_APPLICABLE (0x8A15002B).
+const WINGET_NO_UPGRADE: i32 = -1978335189;
+const MAX_INSTALL_LINES: usize = 200;
+
+#[derive(Debug, Clone, Serialize)]
 pub struct FfmpegStatus {
     pub installed: bool,
     pub version: Option<String>,
@@ -18,330 +36,381 @@ pub struct FfmpegStatus {
     pub ffprobe_path: Option<String>,
     pub source: Option<String>, // "custom" | "path"
     pub winget_available: bool,
+    /// The ffmpeg in use belongs to the WinGet package we install, so
+    /// `winget upgrade` would actually change it.
+    pub winget_managed: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct InstallLogEvent {
-    pub line: String,
-    pub is_done: bool,
-    pub success: Option<bool>,
+// ---------------------------------------------------------------------------
+// Child process helpers
+// ---------------------------------------------------------------------------
+
+/// A hidden child process with no stdin that dies if we stop waiting for it.
+pub fn quiet_command(exe: &Path) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.stdin(Stdio::null()).kill_on_drop(true);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+/// Reads to EOF, one line at a time. Lossy on purpose: `AsyncBufReadExt::lines`
+/// stops at the first invalid UTF-8 byte, and then the child blocks forever on
+/// a full pipe nobody reads.
+pub async fn for_each_line<R: AsyncRead + Unpin>(source: R, mut f: impl FnMut(&str)) {
+    let mut reader = BufReader::new(source);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => f(String::from_utf8_lossy(&buf).trim_end_matches(['\r', '\n'])),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lookup
+// ---------------------------------------------------------------------------
+
+/// `winget.exe` is an app-execution alias: a reparse point that can be launched
+/// but not opened, so `is_file()` alone may miss it. Symlinks must resolve,
+/// which rules out links left behind by an uninstalled WinGet package.
+fn is_launchable(path: &Path) -> bool {
+    path.is_file()
+        || path
+            .symlink_metadata()
+            .map(|m| !m.is_dir() && !m.file_type().is_symlink())
+            .unwrap_or(false)
+}
+
+fn find_in(path_var: &OsStr, exe: &str) -> Option<PathBuf> {
+    std::env::split_paths(path_var)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(exe))
+        .find(|p| is_launchable(p))
+}
+
+fn find_in_path(exe: &str) -> Option<PathBuf> {
+    find_in(&std::env::var_os("PATH")?, exe)
+}
+
+/// First output line of `<exe> -version`, or `None` if it doesn't run.
+async fn probe_version_line(exe: &Path) -> Option<String> {
+    let mut cmd = quiet_command(exe);
+    cmd.arg("-version");
+    let out = tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await.ok()?.ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    Some(stdout.lines().next()?.trim().to_string())
+}
+
+#[derive(Debug, Clone)]
+pub struct FfmpegPaths {
+    pub ffmpeg: PathBuf,
+    pub ffprobe: Option<PathBuf>,
+    source: &'static str,
+}
+
+/// The last custom path that answered `-version`. Failures are not remembered,
+/// so fixing the file on disk works without a restart.
+static VALID_CUSTOM: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+async fn custom_ffmpeg(app: &AppHandle) -> Option<PathBuf> {
+    let configured = load_settings(app).custom_ffmpeg_path?;
+    let mut path = PathBuf::from(configured.trim().trim_matches('"'));
+    if !path.is_absolute() {
+        return None;
+    }
+    if path.is_dir() {
+        path = path.join("ffmpeg.exe");
+    }
+    if !is_launchable(&path) {
+        return None;
+    }
+    let known = lock(&VALID_CUSTOM).as_ref() == Some(&path);
+    if !known {
+        probe_version_line(&path).await?;
+        *lock(&VALID_CUSTOM) = Some(path.clone());
+    }
+    Some(path)
+}
+
+/// Where ffmpeg is, without running it (except once per custom path). Cheap
+/// enough to call for every file of a large Explorer selection.
+pub async fn locate_ffmpeg(app: &AppHandle) -> Option<FfmpegPaths> {
+    let (ffmpeg, source) = match custom_ffmpeg(app).await {
+        Some(p) => (p, "custom"),
+        None => (find_in_path("ffmpeg.exe")?, "path"),
+    };
+    let ffprobe = ffmpeg
+        .parent()
+        .map(|dir| dir.join("ffprobe.exe"))
+        .filter(|p| is_launchable(p))
+        .or_else(|| find_in_path("ffprobe.exe"));
+    Some(FfmpegPaths { ffmpeg, ffprobe, source })
 }
 
 /// Parses the version token from the first line of `ffmpeg -version`.
-/// Examples:
+/// Returns the version and whether it's a git/dated build, which can't be
+/// compared with release numbers:
 /// - `ffmpeg version 7.1-full_build-www.gyan.dev Copyright (c) ...` -> ("7.1", false)
-/// - `ffmpeg version 7.0.2 Copyright ...` -> ("7.0.2", false)
+/// - `ffmpeg version n7.1 Copyright ...` -> ("7.1", false)
 /// - `ffmpeg version N-117452-gabcdef1234 Copyright ...` -> ("N-117452-gabcdef1234", true)
-/// - `ffmpeg version 2024-11-03-git-abcdef-full_build ...` -> ("2024-11-03-git-abcdef", true)
-/// - `ffmpeg version n7.1-3-g123456 ...` -> ("7.1", false) or git
+/// - `ffmpeg version 2024-11-03-git-abcdef-full_build ...` -> (the whole token, true)
 pub fn parse_ffmpeg_version(first_line: &str) -> (String, bool) {
-    let trimmed = first_line.trim();
-    let raw_token = if let Some(after) = trimmed.strip_prefix("ffmpeg version ") {
-        after.split_whitespace().next().unwrap_or("unknown")
-    } else {
-        trimmed.split_whitespace().nth(2).unwrap_or("unknown")
-    };
-
-    let lower = raw_token.to_lowercase();
-    if raw_token.starts_with("N-")
-        || raw_token.starts_with("git-")
-        || lower.contains("-git")
-        || lower.starts_with("git")
-    {
-        return (raw_token.to_string(), true);
+    let token = first_line.split_whitespace().nth(2).unwrap_or("unknown");
+    let lower = token.to_ascii_lowercase();
+    if lower.starts_with("n-") || lower.starts_with("git") || lower.contains("-git") {
+        return (token.to_string(), true);
     }
 
-    // Strip common Gyan/BtbN suffixes such as `-full_build...` or `-essentials_build...`
-    let base = raw_token
-        .split('-')
-        .next()
-        .unwrap_or(raw_token)
-        .trim_start_matches('n')
-        .trim_start_matches('v');
-
-    // Check if `base` looks like a standard numeric release version (e.g., 7.1 or 7.0.2)
-    let is_numeric_release = !base.is_empty()
-        && base.chars().all(|c| c.is_ascii_digit() || c == '.')
-        && base.chars().any(|c| c.is_ascii_digit());
-
-    // Note: YYYY-MM-DD date builds without dots are caught by `-` split above (e.g. "2024")
-    if is_numeric_release && base.contains('.') {
+    // Drop vendor suffixes (`-full_build-…`) and the `n`/`v` tag prefix.
+    let base = token.split('-').next().unwrap_or(token).trim_start_matches(['n', 'v']);
+    if base.contains('.') && is_dotted_number(base) {
         (base.to_string(), false)
     } else {
-        (raw_token.to_string(), true)
+        (token.to_string(), true)
     }
 }
 
-async fn resolve_executable_in_path(exe_name: &str) -> Option<String> {
-    let mut cmd = Command::new("where.exe");
-    cmd.arg(exe_name);
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+/// `7`, `7.1`, `7.0.2`: digits separated by single dots, nothing else.
+pub fn is_dotted_number(s: &str) -> bool {
+    s.split('.').all(|part| part.parse::<u64>().is_ok() && part.bytes().all(|b| b.is_ascii_digit()))
+}
 
-    if let Ok(output) = cmd.output().await {
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            if let Some(first) = stdout.lines().next() {
-                let p = first.trim();
-                if !p.is_empty() {
-                    return Some(p.to_string());
-                }
-            }
+/// Version of the ffmpeg jobs would use, plus the git-build flag.
+pub async fn installed_version(app: &AppHandle) -> Option<(String, bool)> {
+    let paths = locate_ffmpeg(app).await?;
+    Some(parse_ffmpeg_version(&probe_version_line(&paths.ffmpeg).await?))
+}
+
+/// WinGet unpacks to `…\WinGet\Packages\Gyan.FFmpeg_<source>\…` and puts links on PATH.
+fn is_winget_managed(ffmpeg: &Path) -> bool {
+    std::fs::canonicalize(ffmpeg)
+        .map(|p| p.to_string_lossy().to_ascii_lowercase().contains(r"\gyan.ffmpeg_"))
+        .unwrap_or(false)
+}
+
+async fn detect_ffmpeg(app: &AppHandle) -> FfmpegStatus {
+    let paths = locate_ffmpeg(app).await;
+    let ffmpeg = paths.as_ref().map(|p| p.ffmpeg.clone());
+    let ffprobe = paths.as_ref().and_then(|p| p.ffprobe.clone());
+
+    let probe = |exe: Option<PathBuf>| async move {
+        match exe {
+            Some(p) => probe_version_line(&p).await,
+            None => None,
         }
-    }
-    None
-}
+    };
+    let (ffmpeg_line, ffprobe_line) = tokio::join!(probe(ffmpeg.clone()), probe(ffprobe.clone()));
 
-async fn check_winget_available() -> bool {
-    let mut cmd = Command::new("winget");
-    cmd.arg("--version");
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    cmd.output().await.map(|o| o.status.success()).unwrap_or(false)
-}
-
-async fn probe_ffmpeg_binary(candidate: &Path) -> Option<(String, String, bool)> {
-    let mut cmd = Command::new(candidate);
-    cmd.arg("-version");
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    let output = cmd.output().await.ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let first_line = stdout.lines().next()?.trim().to_string();
-    let (version, is_git) = parse_ffmpeg_version(&first_line);
-    Some((first_line, version, is_git))
-}
-
-async fn probe_ffprobe_binary(ffmpeg_path: Option<&Path>) -> (bool, Option<String>) {
-    // 1. Check sibling directory of custom/resolved ffmpeg path first
-    if let Some(fp) = ffmpeg_path {
-        if let Some(parent) = fp.parent() {
-            let sibling = parent.join("ffprobe.exe");
-            let mut cmd = Command::new(&sibling);
-            cmd.arg("-version");
-            #[cfg(target_os = "windows")]
-            cmd.creation_flags(CREATE_NO_WINDOW);
-
-            if let Ok(out) = cmd.output().await {
-                if out.status.success() {
-                    return (true, Some(sibling.to_string_lossy().to_string()));
-                }
-            }
-        }
-    }
-
-    // 2. Fallback to PATH
-    let mut cmd = Command::new("ffprobe");
-    cmd.arg("-version");
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    if let Ok(out) = cmd.output().await {
-        if out.status.success() {
-            let resolved = resolve_executable_in_path("ffprobe")
-                .await
-                .unwrap_or_else(|| "ffprobe".to_string());
-            return (true, Some(resolved));
-        }
-    }
-
-    (false, None)
-}
-
-pub async fn detect_ffmpeg_internal(app: &AppHandle) -> FfmpegStatus {
-    let settings = load_settings(app);
-    let winget_available = check_winget_available().await;
-
-    // (a) Check user-configured custom path if configured and valid
-    if let Some(ref custom_str) = settings.custom_ffmpeg_path {
-        let trimmed = custom_str.trim();
-        if !trimmed.is_empty() {
-            let candidate_path = {
-                let p = PathBuf::from(trimmed);
-                if p.is_dir() {
-                    p.join("ffmpeg.exe")
-                } else {
-                    p
-                }
-            };
-            if let Some((first_line, version, is_git)) = probe_ffmpeg_binary(&candidate_path).await
-            {
-                let (ffprobe_available, ffprobe_path) =
-                    probe_ffprobe_binary(Some(&candidate_path)).await;
-                return FfmpegStatus {
-                    installed: true,
-                    version: Some(version),
-                    raw_first_line: Some(first_line),
-                    is_git_build: is_git,
-                    executable_path: Some(candidate_path.to_string_lossy().to_string()),
-                    ffprobe_available,
-                    ffprobe_path,
-                    source: Some("custom".to_string()),
-                    winget_available,
-                };
-            }
-        }
-    }
-
-    // (b) Check `ffmpeg -version` from PATH
-    if let Some((first_line, version, is_git)) = probe_ffmpeg_binary(Path::new("ffmpeg")).await {
-        let resolved_path = resolve_executable_in_path("ffmpeg")
-            .await
-            .unwrap_or_else(|| "ffmpeg".to_string());
-        let path_buf = PathBuf::from(&resolved_path);
-        let (ffprobe_available, ffprobe_path) = probe_ffprobe_binary(Some(&path_buf)).await;
-
-        return FfmpegStatus {
-            installed: true,
-            version: Some(version),
-            raw_first_line: Some(first_line),
-            is_git_build: is_git,
-            executable_path: Some(resolved_path),
-            ffprobe_available,
-            ffprobe_path,
-            source: Some("path".to_string()),
-            winget_available,
-        };
-    }
-
+    let installed = ffmpeg_line.is_some();
+    let ffprobe_available = installed && ffprobe_line.is_some();
+    let version = ffmpeg_line.as_deref().map(parse_ffmpeg_version);
+    let text = |p: PathBuf| p.to_string_lossy().to_string();
     FfmpegStatus {
-        installed: false,
-        version: None,
-        raw_first_line: None,
-        is_git_build: false,
-        executable_path: None,
-        ffprobe_available: false,
-        ffprobe_path: None,
-        source: None,
-        winget_available,
+        installed,
+        is_git_build: version.as_ref().is_some_and(|(_, git)| *git),
+        version: version.map(|(v, _)| v),
+        raw_first_line: ffmpeg_line,
+        winget_managed: installed && ffmpeg.as_deref().is_some_and(is_winget_managed),
+        executable_path: ffmpeg.filter(|_| installed).map(text),
+        ffprobe_available,
+        ffprobe_path: ffprobe.filter(|_| ffprobe_available).map(text),
+        source: paths.filter(|_| installed).map(|p| p.source.to_string()),
+        winget_available: find_in_path("winget.exe").is_some(),
     }
 }
 
 #[tauri::command]
 pub async fn check_ffmpeg(app: AppHandle) -> Result<FfmpegStatus, String> {
-    Ok(detect_ffmpeg_internal(&app).await)
+    let status = detect_ffmpeg(&app).await;
+    if status.installed {
+        set_missing_ffmpeg_alert(&app, None);
+    }
+    Ok(status)
+}
+
+// ---------------------------------------------------------------------------
+// WinGet install / update
+// ---------------------------------------------------------------------------
+
+/// Lives in Rust so the log and the running flag survive page navigation.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct InstallState {
+    pub running: bool,
+    pub lines: Vec<String>,
+    /// `None` until a run has finished.
+    pub success: Option<bool>,
+}
+
+static INSTALL: Mutex<InstallState> = Mutex::new(InstallState {
+    running: false,
+    lines: Vec::new(),
+    success: None,
+});
+
+pub fn is_install_running() -> bool {
+    lock(&INSTALL).running
+}
+
+/// Applies a change and broadcasts the whole state. Emitting under the lock
+/// keeps events in order (`emit` only queues work for the event loop).
+fn update_install(app: &AppHandle, f: impl FnOnce(&mut InstallState)) {
+    let mut state = lock(&INSTALL);
+    f(&mut state);
+    let excess = state.lines.len().saturating_sub(MAX_INSTALL_LINES);
+    state.lines.drain(..excess);
+    let _ = app.emit("ffmpeg-install-state", &*state);
+}
+
+/// WinGet redraws its spinner and progress bar with `\r`; keep what would be
+/// left on screen and drop lines that are only decoration.
+fn clean_winget_line(line: &str) -> Option<&str> {
+    let visible = line.rsplit('\r').next().unwrap_or(line).trim();
+    visible.chars().any(char::is_alphanumeric).then_some(visible)
+}
+
+async fn run_winget(app: &AppHandle, winget: &Path, args: &[&str]) -> Result<String, String> {
+    let mut child = quiet_command(winget)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to launch WinGet: {}", e))?;
+
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let log = |line: &str| {
+        if let Some(l) = clean_winget_line(line) {
+            update_install(app, |s| s.lines.push(l.to_string()));
+        }
+    };
+    let read_out = async {
+        if let Some(out) = stdout {
+            for_each_line(out, log).await;
+        }
+    };
+    let read_err = async {
+        if let Some(err) = stderr {
+            for_each_line(err, log).await;
+        }
+    };
+    let (status, _, _) = tokio::join!(child.wait(), read_out, read_err);
+    let status = status.map_err(|e| format!("Failed while waiting for WinGet: {}", e))?;
+
+    if status.success() {
+        Ok("Done. If FFmpeg was just installed, restart FFMPEG-Toolkit so it sees the new PATH.".into())
+    } else if status.code() == Some(WINGET_NO_UPGRADE) {
+        Ok("FFmpeg is already up to date in WinGet.".into())
+    } else {
+        Err(format!("WinGet failed (exit code {}).", status.code().unwrap_or(-1)))
+    }
+}
+
+#[tauri::command]
+pub fn get_install_state() -> InstallState {
+    lock(&INSTALL).clone()
 }
 
 #[tauri::command]
 pub async fn install_or_update_ffmpeg(app: AppHandle, is_update: bool) -> Result<bool, String> {
-    if !check_winget_available().await {
-        return Err(
-            "WinGet is not available on this system. Please download FFmpeg from gyan.dev."
-                .to_string(),
-        );
+    let winget = find_in_path("winget.exe")
+        .ok_or("WinGet is not available on this system. Please download FFmpeg from gyan.dev.")?;
+    let args = [
+        if is_update { "upgrade" } else { "install" },
+        "--id",
+        "Gyan.FFmpeg",
+        "-e",
+        "--accept-source-agreements",
+        "--accept-package-agreements",
+    ];
+
+    let mut already_running = false;
+    update_install(&app, |s| {
+        already_running = s.running;
+        if !s.running {
+            *s = InstallState {
+                running: true,
+                lines: vec![format!("> winget {}", args.join(" "))],
+                success: None,
+            };
+        }
+    });
+    if already_running {
+        return Err("WinGet is already running.".into());
     }
 
-    let args: Vec<&str> = if is_update {
-        vec![
-            "upgrade",
-            "--id",
-            "Gyan.FFmpeg",
-            "-e",
-            "--accept-source-agreements",
-            "--accept-package-agreements",
-        ]
-    } else {
-        vec![
-            "install",
-            "--id",
-            "Gyan.FFmpeg",
-            "-e",
-            "--accept-source-agreements",
-            "--accept-package-agreements",
-        ]
-    };
-
-    let _ = app.emit(
-        "ffmpeg-install-log",
-        InstallLogEvent {
-            line: format!("> winget {}", args.join(" ")),
-            is_done: false,
-            success: None,
-        },
-    );
-
-    let mut cmd = Command::new("winget");
-    cmd.args(&args);
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::piped());
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to launch winget: {}", e))?;
-
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-
-    let app_out = app.clone();
-    let out_task = tokio::spawn(async move {
-        if let Some(out) = stdout {
-            let mut reader = BufReader::new(out).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
-                let cleaned = line.trim().to_string();
-                if !cleaned.is_empty() {
-                    let _ = app_out.emit(
-                        "ffmpeg-install-log",
-                        InstallLogEvent {
-                            line: cleaned,
-                            is_done: false,
-                            success: None,
-                        },
-                    );
-                }
-            }
-        }
+    let result = run_winget(&app, &winget, &args).await;
+    let ok = result.is_ok();
+    let message = result.unwrap_or_else(|e| e);
+    update_install(&app, |s| {
+        s.running = false;
+        s.lines.push(message);
+        s.success = Some(ok);
     });
-
-    let app_err = app.clone();
-    let err_task = tokio::spawn(async move {
-        if let Some(err) = stderr {
-            let mut reader = BufReader::new(err).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
-                let cleaned = line.trim().to_string();
-                if !cleaned.is_empty() {
-                    let _ = app_err.emit(
-                        "ffmpeg-install-log",
-                        InstallLogEvent {
-                            line: cleaned,
-                            is_done: false,
-                            success: None,
-                        },
-                    );
-                }
-            }
-        }
-    });
-
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| format!("Failed while waiting for winget: {}", e))?;
-
-    let _ = out_task.await;
-    let _ = err_task.await;
-
-    let ok = status.success();
-    let msg = if ok {
-        "WinGet operation completed successfully. Note: If FFmpeg was just installed, you may need to restart the app for PATH changes to take effect."
-    } else {
-        "WinGet operation exited with a non-zero status code."
-    };
-
-    let _ = app.emit(
-        "ffmpeg-install-log",
-        InstallLogEvent {
-            line: msg.to_string(),
-            is_done: true,
-            success: Some(ok),
-        },
-    );
-
+    // The window may have been closed while WinGet kept the app alive.
+    exit_if_unused(&app, Duration::ZERO);
     Ok(ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_release_and_git_versions() {
+        let cases = [
+            ("ffmpeg version 7.1-full_build-www.gyan.dev Copyright (c) 2000-2024", "7.1", false),
+            ("ffmpeg version 7.0.2 Copyright", "7.0.2", false),
+            ("ffmpeg version n7.1-3-g123456 Copyright", "7.1", false),
+            ("ffmpeg version N-117452-gabcdef1234 Copyright", "N-117452-gabcdef1234", true),
+            ("ffmpeg version 2024-11-03-git-abcdef-full_build Copyright", "2024-11-03-git-abcdef-full_build", true),
+            ("garbage", "unknown", true),
+        ];
+        for (line, version, git) in cases {
+            assert_eq!(parse_ffmpeg_version(line), (version.to_string(), git), "{line}");
+        }
+    }
+
+    #[test]
+    fn dotted_numbers_only() {
+        for ok in ["7", "7.1", "7.0.2"] {
+            assert!(is_dotted_number(ok), "{ok}");
+        }
+        for bad in ["", ".", "7.", "7..1", "7.1-rc", "+7.1", "<html>"] {
+            assert!(!is_dotted_number(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn path_lookup_skips_relative_dirs_and_folders() {
+        let root = std::env::temp_dir().join(format!("fftk-path-{}", uuid::Uuid::new_v4()));
+        let (a, b) = (root.join("a"), root.join("b"));
+        std::fs::create_dir_all(a.join("tool.exe")).unwrap(); // a folder with the exe's name
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(b.join("tool.exe"), "").unwrap();
+
+        let var = std::env::join_paths([Path::new("."), &a, &b]).unwrap();
+        assert_eq!(find_in(&var, "tool.exe"), Some(b.join("tool.exe")));
+        assert_eq!(find_in(&var, "missing.exe"), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn winget_lines_keep_only_visible_text() {
+        assert_eq!(clean_winget_line("  - \r  \\ \r  Found FFmpeg [Gyan.FFmpeg]"), Some("Found FFmpeg [Gyan.FFmpeg]"));
+        assert_eq!(clean_winget_line("  - \r  | "), None);
+        assert_eq!(clean_winget_line("-----"), None);
+    }
+
+    #[tokio::test]
+    async fn line_reader_survives_invalid_utf8() {
+        let mut lines = Vec::new();
+        for_each_line(&b"one\r\n\xff\xfe two\nthree"[..], |l| lines.push(l.to_string())).await;
+        assert_eq!(lines.len(), 3);
+        assert_eq!((lines[0].as_str(), lines[2].as_str()), ("one", "three"));
+    }
 }

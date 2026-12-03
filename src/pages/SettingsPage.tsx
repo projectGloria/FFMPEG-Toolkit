@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { api, AppSettings, ContextMenuStatus, errorText, LaunchMode } from "../lib/tauri";
-import { PageHeader, Row, Section, Toggle } from "../components/ui";
+import { PageHeader, Radio, Row, Section, Toggle } from "../components/ui";
 
 const LAUNCH_MODES: { id: LaunchMode; label: string; description: string }[] = [
   { id: "popup", label: "Compact popup", description: "Small always-on-top window with progress and cancel." },
@@ -41,7 +41,7 @@ export const SettingsPage: React.FC<Props> = ({ settings, onSettingsChange, onMe
   return (
     <>
       <PageHeader title="Settings" />
-      <div className="flex-1 space-y-5 overflow-y-auto px-6 py-5">
+      <div className="scroll-pane flex-1 space-y-5 px-6 py-5">
         <Section
           title="Explorer context menu"
           description={
@@ -65,6 +65,11 @@ export const SettingsPage: React.FC<Props> = ({ settings, onSettingsChange, onMe
               Registered for a different exe ({menu.registered_exe_path}). It's re-synced on every start, so restarting this build fixes it.
             </div>
           )}
+          {menu?.sync_error && (
+            <div className="select-text break-words px-4 py-2.5 text-xs text-rose-300">
+              The last update failed, so Explorer may show an old or incomplete menu. Turn it off and on again to retry. ({menu.sync_error})
+            </div>
+          )}
         </Section>
 
         <Section title="When launched from Explorer">
@@ -72,14 +77,13 @@ export const SettingsPage: React.FC<Props> = ({ settings, onSettingsChange, onMe
             {LAUNCH_MODES.map((m) => (
               <label
                 key={m.id}
-                className={`flex cursor-pointer items-start gap-3 rounded-md px-2 py-2 ${settings.launch_mode === m.id ? "bg-zinc-800" : "hover:bg-zinc-800/50"}`}
+                className={`flex cursor-pointer items-start gap-3 rounded-md px-2 py-2 transition-colors active:bg-zinc-700 ${settings.launch_mode === m.id ? "bg-zinc-800" : "hover:bg-zinc-800/50"}`}
               >
-                <input
-                  type="radio"
+                <Radio
                   name="launch_mode"
                   checked={settings.launch_mode === m.id}
                   onChange={() => patch({ launch_mode: m.id })}
-                  className="mt-0.5 accent-purple-600"
+                  className="mt-0.5"
                 />
                 <div>
                   <div className="text-[13px] font-medium text-zinc-200">{m.label}</div>

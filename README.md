@@ -37,7 +37,7 @@
 
 **FFMPEG-Toolkit** is a lightweight Windows 10/11 desktop utility built with **Tauri v2** (Rust backend, React 18 + TypeScript + Vite + Tailwind CSS frontend). It integrates directly with the Windows shell by registering custom, user-defined FFmpeg actions into the Windows Explorer cascading right-click menu under `HKEY_CURRENT_USER`—requiring no administrative privileges.
 
-Whenever you select one or more media files in Explorer and trigger a command, jobs are dispatched to a centralized, sequential processing queue with real-time percentage progress, speed telemetry, and non-destructive output handling.
+Whenever you select one or more media files in Explorer and trigger a command, jobs are dispatched to a centralized, sequential processing queue with real-time percentage progress and non-destructive output handling.
 
 ---
 
@@ -46,8 +46,9 @@ Whenever you select one or more media files in Explorer and trigger a command, j
 - **Cascading Context Menu per File Category**: Define actions tailored specifically to **Video**, **Audio**, **Image**, or **Subtitle** files. Commands register automatically against relevant extensions and Windows perceived types.
 - **Sequential Job Queue**: Selecting multiple files feeds into a single queue managed via `tauri-plugin-single-instance`, preventing multiple FFmpeg processes from saturating your CPU and GPU.
 - **Accurate Live Progress**: Computes real-time progress percentages by parsing `-progress pipe:1` microseconds against `ffprobe` container durations.
-- **Safe Windows-Aware Argument Tokenizer**: Tokenizes arguments before substituting `{input}`, `{output}`, `{name}`, `{dir}`, and `{ext}` placeholders, ensuring paths containing spaces never require fragile manual escaping.
+- **Safe Windows-Aware Argument Tokenizer**: Tokenizes arguments before substituting `{input}`, `{output}`, `{name}`, `{dir}`, `{ext}`, and `{sub_codec}` placeholders, ensuring paths containing spaces never require fragile manual escaping.
 - **Non-Destructive Output Naming**: Target files automatically append ` (1)`, ` (2)` increments if a file with the destination name already exists.
+- **Cut While Converting**: Every video and audio command offers **With timespan…** in Explorer: enter a start and end time and only that part is processed.
 - **Multiple Explorer Launch Modes**: Configure how jobs appear when invoked from Explorer: a compact always-on-top progress popup, full window view, or background processing with Windows desktop toast notifications.
 - **Human-Readable Markdown Sync**: Export your entire command configuration into structured Markdown files, and import them back using duplicate-aware merge or full replacement.
 - **Built-in FFmpeg Detection & WinGet Updater**: Validates local `ffmpeg` and `ffprobe` binaries, checks for Gyan.dev release updates, and installs or upgrades FFmpeg directly via WinGet with live console streaming.
@@ -68,7 +69,7 @@ Whenever you select one or more media files in Explorer and trigger a command, j
 
 <p align="center">
   <img src="docs/assets/queue-page.png" alt="Sequential Job Queue" width="880" />
-  <br /><em>Sequential Job Queue: Real-time encoding progress, speed metrics, output folder access, and task cancellation.</em>
+  <br /><em>Sequential Job Queue: Real-time encoding progress, output folder access, and task cancellation.</em>
 </p>
 
 <p align="center">
@@ -125,7 +126,7 @@ flowchart TD
 
 ### Getting Started
 
-1. Download the latest release installer (`.exe` or `.msi`) from the [Releases](https://github.com/projectGloria/FFMPEG-Toolkit/releases) page.
+1. Download the latest release installer (`.exe`) from the [Releases](https://github.com/projectGloria/FFMPEG-Toolkit/releases) page.
 2. Run the installer and launch **FFMPEG-Toolkit**.
 3. On first run, default presets for Video, Audio, Image, and Subtitle conversion are populated automatically.
 4. Verify your FFmpeg installation in the **FFmpeg** tab. If not found, click **Install with WinGet** to automatically set up the Gyan.dev FFmpeg build.
@@ -141,6 +142,13 @@ Right-click any supported media file in Windows Explorer, navigate to **FFMPEG-T
 
 > **Windows 11 Note**: On Windows 11, classic cascading shell verbs are located under **Show more options** (`Shift + F10`).
 
+Video and audio commands open two more choices:
+
+- **With timespan…** asks for a start and end time, then runs the command on that part only. Write times like `1:30`, `0:01:30`, `90` or `1:30.5`, and leave one empty for the start or end of the file. Several selected files share the same times.
+- **Without timespan** runs the command on the whole file.
+
+> Commands that don't re-encode video (**Remux…**) can only start at a keyframe, so the cut may begin a few seconds before the start time. Commands that re-encode start at the exact time.
+
 ### 2. Creating Custom Commands
 
 Navigate to any category tab (**Video**, **Audio**, **Image**, or **Subtitle**) and click **New command**.
@@ -154,6 +162,7 @@ Navigate to any category tab (**Video**, **Audio**, **Image**, or **Subtitle**) 
 | `{name}` | Source filename without file extension. |
 | `{dir}` | Folder path containing the source file. |
 | `{ext}` | Source file extension (without leading dot). |
+| `{sub_codec}` | Subtitle codec for MKV output: `srt` when the source has MP4 text subtitles (MKV cannot store those), otherwise `copy`. |
 
 #### Example Command: Web-Optimized H.264 MP4
 
@@ -176,18 +185,23 @@ You can test any command directly inside the application without navigating thro
 
 Use the **Export .md** button in the sidebar footer to export your entire configuration to a readable markdown file:
 
-```markdown
+````markdown
 # FFMPEG-Toolkit Commands
 
 ## Video
 
 ### Convert to MP4 (H.264 · near-lossless)
 - Output: `{name}_h264.mp4`
-- Submenu:
-- Args: `-i {input} -map 0:V:0 -map 0:a? -c:v libx264 -preset slow -crf 16 -pix_fmt yuv420p -c:a aac -b:a 320k -movflags +faststart {output}`
-```
+- Enabled: yes
 
-To restore or import commands, click **Import .md** and choose between **Merge** (skips duplicates by label) or **Replace all**.
+```ffmpeg
+-i {input} -map 0:V:0 -map 0:a? -c:v libx264 -preset slow -crf 16 -pix_fmt yuv420p -c:a aac -b:a 320k -movflags +faststart {output}
+```
+````
+
+A command that sits in a submenu also has a `- Submenu: <name>` line.
+
+To restore or import commands, click **Import .md** and choose between **Merge** (skips commands you already have: same category, label and arguments) or **Replace all** (saves a backup of your current commands first).
 
 ---
 
@@ -223,13 +237,13 @@ To restore or import commands, click **Import .md** and choose between **Merge**
    cargo test --manifest-path src-tauri/Cargo.toml
    ```
 
-5. **Compile release installers**:
+5. **Compile a release build**:
    ```powershell
    npm run tauri build
    ```
-   Built binaries and installation packages (`.exe`, `.msi`) are generated in:
+   This produces the standalone app; the installer is made by the release workflow:
    ```text
-   src-tauri/target/release/bundle/
+   src-tauri/target/release/FFMPEG-Toolkit.exe
    ```
 
 ---
@@ -239,20 +253,32 @@ To restore or import commands, click **Import .md** and choose between **Merge**
 All right-click shell verbs are registered strictly under `HKEY_CURRENT_USER`:
 
 ```text
-HKCU\Software\Classes\SystemFileAssociations\<target>\shell\FFMPEGToolkit
+HKCU\Software\Classes\SystemFileAssociations\<target>\shell\FFMPEGToolkit_NN
   ├─ MUIVerb     = "FFMPEG-Toolkit"
   ├─ SubCommands = ""
-  ├─ Icon        = "\"C:\path\to\ffmpeg-toolkit.exe\",0"
-  ├─ ExePath     = "C:\path\to\ffmpeg-toolkit.exe"
+  ├─ Icon        = "\"C:\path\to\FFMPEG-Toolkit.exe\",0"
+  ├─ ExePath     = "C:\path\to\FFMPEG-Toolkit.exe"
   └─ shell
        ├─ 00_<id8>   MUIVerb = "<Command Label>"
-       │    └─ command (Default) = "\"C:\path\to\ffmpeg-toolkit.exe\" --cmd <command-id> \"%1\""
+       │    ├─ SubCommands = ""
+       │    └─ shell
+       │         ├─ 0   MUIVerb = "With timespan…"
+       │         │    └─ command (Default) = "\"C:\path\to\FFMPEG-Toolkit.exe\" --cmd <command-id> --timespan \"%1\""
+       │         └─ 1   MUIVerb = "Without timespan"
+       │              └─ command (Default) = "\"C:\path\to\FFMPEG-Toolkit.exe\" --cmd <command-id> \"%1\""
        └─ 01_<id8>   ...
+```
+
+Image and subtitle commands, and any command without `-i {input}`, have `command` directly under their own key:
+
+```text
+       └─ 00_<id8>   MUIVerb = "<Command Label>"
+            └─ command (Default) = "\"C:\path\to\FFMPEG-Toolkit.exe\" --cmd <command-id> \"%1\""
 ```
 
 - **Zero Elevation**: Runs and registers without Administrator privileges or UAC popups.
 - **Self-Healing Sync**: The registry tree is synchronized whenever commands are modified, and verified on application startup to handle executable path changes.
-- **16-Verb Limit Management**: Windows Explorer limits cascading menus to a maximum of 16 static verbs. FFMPEG-Toolkit maps command submenus (`group`) to distinct top-level roots (`FFMPEG · <Submenu> ▶`) and automatically partitions oversized sets across indexed roots (`... (2)`).
+- **16-Verb Limit Management**: Windows Explorer limits cascading menus to a maximum of 16 static verbs. FFMPEG-Toolkit maps command submenus (`group`) to distinct top-level roots (`FFMPEG · <Submenu> ▶`) and automatically partitions oversized sets across indexed roots (`... (2)`). A command with the timespan choices counts as 3 verbs, so 5 of them fit in one root.
 
 ---
 

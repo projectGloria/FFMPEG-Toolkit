@@ -13,6 +13,14 @@
     @apply bg-zinc-950 text-zinc-200 antialiased;
     /* Desktop app, not a web page: no rubber-band scroll or text-select on chrome. */
     overscroll-behavior: none;
+    overflow: hidden;
+    user-select: none;
+  }
+  input,
+  textarea,
+  code,
+  pre {
+    user-select: text;
   }
   code,
   pre,
@@ -20,16 +28,25 @@
     font-family: "Cascadia Mono", Consolas, ui-monospace, monospace;
   }
   ::-webkit-scrollbar {
-    width: 10px;
-    height: 10px;
+    width: 6px;
+    height: 6px;
   }
   ::-webkit-scrollbar-thumb {
-    @apply rounded-full border-2 border-solid border-transparent bg-zinc-700 bg-clip-padding;
+    @apply rounded-full bg-zinc-700 hover:bg-zinc-600 active:bg-zinc-500;
   }
-  ::-webkit-scrollbar-track {
+  ::-webkit-scrollbar-track,
+  ::-webkit-scrollbar-corner {
     background: transparent;
   }
   ::selection {
     @apply bg-purple-600 text-white;
+  }
+}
+
+@layer components {
+  /* The gutter is reserved, so content doesn't jump when the bar appears. */
+  .scroll-pane {
+    overflow-y: auto;
+    scrollbar-gutter: stable;
   }
 }

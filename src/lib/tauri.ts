@@ -26,11 +26,15 @@ export interface FfmpegStatus {
   ffprobe_path: string | null;
   source: string | null;
   winget_available: boolean;
+  /** `winget upgrade` would change the ffmpeg in use. */
+  winget_managed: boolean;
 }
 
-export interface InstallLogEvent {
-  line: string;
-  is_done: boolean;
+/** Whole state of the WinGet run, sent with every `ffmpeg-install-state` event. */
+export interface InstallState {
+  running: boolean;
+  lines: string[];
+  /** `null` until a run has finished. */
   success: boolean | null;
 }
 
@@ -49,6 +53,8 @@ export interface ContextMenuStatus {
   current_exe_path: string;
   path_matches: boolean;
   registered_commands: number;
+  /** Why the last registry rewrite failed. */
+  sync_error: string | null;
 }
 
 export type FileCategory = "video" | "audio" | "image" | "subtitle";
@@ -83,6 +89,8 @@ export interface ImportResult {
   imported: number;
   skipped: number;
   invalid: string[];
+  /** Where "Replace all" saved the previous list. */
+  backup_path: string | null;
 }
 
 export type JobState = "queued" | "running" | "completed" | "failed" | "cancelled";
@@ -102,11 +110,24 @@ export interface JobItem {
   command_line: string | null;
 }
 
+/** A "With timespan" launch waiting for its start and end time. */
+export interface TimespanPrompt {
+  id: string;
+  command_id: string;
+  label: string;
+  files: string[];
+  /** Length of the first file in seconds, once it's known. */
+  duration: number | null;
+  /** The video isn't re-encoded, so the cut can't start at an exact frame. */
+  keyframe_start: boolean;
+}
+
 export const api = {
   checkFfmpeg: () => invoke<FfmpegStatus>("check_ffmpeg"),
   checkUpdate: () => invoke<UpdateCheckResult>("check_update"),
   installOrUpdateFfmpeg: (isUpdate: boolean) =>
     invoke<boolean>("install_or_update_ffmpeg", { isUpdate }),
+  getInstallState: () => invoke<InstallState>("get_install_state"),
 
   contextMenuStatus: () => invoke<ContextMenuStatus>("context_menu_status"),
   setContextMenuEnabled: (enabled: boolean) =>
@@ -129,10 +150,16 @@ export const api = {
 
   runCommand: (commandId: string, files: string[]) =>
     invoke<JobItem[]>("run_command", { commandId, files }),
+  getTimespanPrompt: () => invoke<TimespanPrompt | null>("get_timespan_prompt"),
+  /** Rejects with what is wrong with the times; the prompt stays open then. */
+  answerTimespan: (promptId: string, start: string, end: string, cancel = false) =>
+    invoke<void>("answer_timespan", { promptId, start, end, cancel }),
   cancelJob: (jobId: string) => invoke<void>("cancel_job", { jobId }),
   getJobs: () => invoke<JobItem[]>("get_jobs"),
   clearFinishedJobs: () => invoke<JobItem[]>("clear_finished_jobs"),
   getMissingFfmpegAlert: () => invoke<string | null>("get_missing_ffmpeg_alert"),
+  /** The tab the backend wants shown, handed out once. */
+  takePendingTab: () => invoke<string | null>("take_pending_tab"),
   openMainWindowFromPopup: (tab?: string) =>
     invoke<void>("open_main_window_from_popup", { tab: tab ?? null }),
 

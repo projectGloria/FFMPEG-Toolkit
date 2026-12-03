@@ -27,7 +27,7 @@ impl Preset {
 }
 
 /// Explorer drops every entry past the 16th in a static cascading menu, so the
-/// video list (25 entries) is split into submenus that each stay well under it.
+/// video list (25 entries) is split into submenus (and `context_menu.rs` splits those further).
 const G_CONVERT: &str = "Convert video";
 const G_AUDIO: &str = "Extract audio";
 const G_SUBS: &str = "Extract subtitles";
@@ -84,14 +84,14 @@ fn video_presets() -> Vec<Preset> {
             "Convert to MP4 (H.264 · near-lossless)",
             "{name}_h264",
             "mp4",
-            "-i {input} -map 0:V:0 -map 0:a? -c:v libx264 -preset slow -crf 16 -pix_fmt yuv420p -c:a aac -b:a 320k -movflags +faststart {output}",
+            r#"-i {input} -map 0:V:0 -map 0:a? -vf "crop=trunc(iw/2)*2:trunc(ih/2)*2" -c:v libx264 -preset slow -crf 16 -pix_fmt yuv420p -c:a aac -b:a 320k -movflags +faststart {output}"#,
         ),
         p(
             "Convert to MP4 (H.265 10-bit · near-lossless)",
             "{name}_hevc",
             "mp4",
             // hvc1 tag = plays in QuickTime/iOS; 10-bit avoids banding even from 8-bit sources.
-            "-i {input} -map 0:V:0 -map 0:a? -c:v libx265 -preset slow -crf 18 -pix_fmt yuv420p10le -tag:v hvc1 -x265-params log-level=error -c:a aac -b:a 320k -movflags +faststart {output}",
+            r#"-i {input} -map 0:V:0 -map 0:a? -vf "crop=trunc(iw/2)*2:trunc(ih/2)*2" -c:v libx265 -preset slow -crf 18 -pix_fmt yuv420p10le -tag:v hvc1 -x265-params log-level=error -c:a aac -b:a 320k -movflags +faststart {output}"#,
         ),
         p(
             "Remux to MP4 (no re-encode · lossless)",
@@ -104,13 +104,13 @@ fn video_presets() -> Vec<Preset> {
             "{name}",
             "mkv",
             // All video/audio/subtitle tracks + attachments (fonts for ASS), bit-exact.
-            "-i {input} -map 0:V -map 0:a? -map 0:s? -map 0:t? -c copy {output}",
+            "-i {input} -map 0:V -map 0:a? -map 0:s? -map 0:t? -c copy -c:s {sub_codec} {output}",
         ),
         p(
             "Convert to MKV (AV1 10-bit · original audio & subs)",
             "{name}_av1",
             "mkv",
-            "-i {input} -map 0:V:0 -map 0:a? -map 0:s? -map 0:t? -c copy -c:v libsvtav1 -preset 4 -crf 20 -pix_fmt yuv420p10le {output}",
+            "-i {input} -map 0:V:0 -map 0:a? -map 0:s? -map 0:t? -c copy -c:s {sub_codec} -c:v libsvtav1 -preset 4 -crf 20 -pix_fmt yuv420p10le {output}",
         ),
         p(
             "Convert to WebM (VP9 · near-lossless)",
@@ -139,7 +139,7 @@ fn video_presets() -> Vec<Preset> {
             "Convert to AVI (Xvid · legacy players)",
             "{name}",
             "avi",
-            "-i {input} -map 0:V:0 -map 0:a:0? -c:v libxvid -q:v 2 -vtag XVID -c:a libmp3lame -b:a 320k {output}",
+            r#"-i {input} -map 0:V:0 -map 0:a:0? -vf "crop=trunc(iw/2)*2:trunc(ih/2)*2" -c:v libxvid -q:v 2 -vtag XVID -c:a libmp3lame -b:a 320k {output}"#,
         ),
         p(
             "Convert to GIF (high-quality palette)",
@@ -257,10 +257,79 @@ pub fn all_presets() -> Vec<CustomCommand> {
     FileCategory::ALL.iter().flat_map(|&c| presets_for(c)).collect()
 }
 
+/// Args that earlier versions shipped and that fail on some files, by preset
+/// label: odd frame sizes break 4:2:0 encoders, and MP4 text subtitles can't be
+/// copied into MKV.
+const LEGACY_ARGS: &[(&str, &str)] = &[
+    (
+        "Convert to MP4 (H.264 · near-lossless)",
+        "-i {input} -map 0:V:0 -map 0:a? -c:v libx264 -preset slow -crf 16 -pix_fmt yuv420p -c:a aac -b:a 320k -movflags +faststart {output}",
+    ),
+    (
+        "Convert to MP4 (H.265 10-bit · near-lossless)",
+        "-i {input} -map 0:V:0 -map 0:a? -c:v libx265 -preset slow -crf 18 -pix_fmt yuv420p10le -tag:v hvc1 -x265-params log-level=error -c:a aac -b:a 320k -movflags +faststart {output}",
+    ),
+    (
+        "Remux to MKV (no re-encode · lossless)",
+        "-i {input} -map 0:V -map 0:a? -map 0:s? -map 0:t? -c copy {output}",
+    ),
+    (
+        "Convert to MKV (AV1 10-bit · original audio & subs)",
+        "-i {input} -map 0:V:0 -map 0:a? -map 0:s? -map 0:t? -c copy -c:v libsvtav1 -preset 4 -crf 20 -pix_fmt yuv420p10le {output}",
+    ),
+    (
+        "Convert to AVI (Xvid · legacy players)",
+        "-i {input} -map 0:V:0 -map 0:a:0? -c:v libxvid -q:v 2 -vtag XVID -c:a libmp3lame -b:a 320k {output}",
+    ),
+];
+
+/// Gives untouched copies of the old presets their fixed args. Anything the
+/// user edited (args or output format) is left alone. Returns how many changed.
+pub fn upgrade_legacy_presets(cmds: &mut [CustomCommand]) -> usize {
+    let current = presets_for(FileCategory::Video);
+    let mut upgraded = 0;
+    for c in cmds.iter_mut().filter(|c| c.category == FileCategory::Video) {
+        let fixed = LEGACY_ARGS
+            .iter()
+            .find(|(_, old)| *old == c.args)
+            .and_then(|(label, _)| current.iter().find(|p| p.label == *label && p.output_ext == c.output_ext));
+        if let Some(p) = fixed {
+            c.args = p.args.clone();
+            upgraded += 1;
+        }
+    }
+    upgraded
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::{resolve, validate};
+    use crate::commands::{can_cut, resolve, resolve_with, validate, Timespan};
+
+    #[test]
+    fn only_untouched_old_presets_are_upgraded() {
+        let current = presets_for(FileCategory::Video);
+        let mut old = current.clone();
+        for (label, args) in LEGACY_ARGS {
+            let c = old.iter_mut().find(|c| c.label == *label).expect(label);
+            assert_ne!(c.args, *args, "{label} was not fixed");
+            c.args = args.to_string();
+        }
+        let before = old.clone();
+        let mut edited = old[0].clone();
+        edited.args.push_str(" -t 5");
+        let mut other_ext = old.iter().find(|c| c.output_ext == "mkv").unwrap().clone();
+        other_ext.output_ext = "mp4".into();
+        old.extend([edited.clone(), other_ext.clone()]);
+
+        assert_eq!(upgrade_legacy_presets(&mut old), LEGACY_ARGS.len());
+        for ((now, was), want) in old.iter().zip(&before).zip(&current) {
+            assert_eq!(now.args, want.args);
+            assert_eq!(now.id, was.id);
+        }
+        assert_eq!(old[current.len()..], [edited, other_ext]);
+        assert_eq!(upgrade_legacy_presets(&mut old), 0);
+    }
 
     #[test]
     fn presets_are_valid_and_unique() {
@@ -285,7 +354,8 @@ mod tests {
         assert_eq!(r.argv[i + 1], "aformat=channel_layouts=7.1|5.1|stereo|mono");
     }
 
-    /// Runs every preset through real ffmpeg. Needs `FFTK_SAMPLES` = a dir with
+    /// Runs every preset through real ffmpeg, whole and "With timespan" (1 s to
+    /// 2 s, so the samples must be longer than that). Needs `FFTK_SAMPLES` = a dir with
     /// sample.mkv / sample.flac / sample.png / sample.srt (see test notes).
     /// `cargo test -- --ignored presets_run_in_ffmpeg`
     #[test]
@@ -301,17 +371,21 @@ mod tests {
                 FileCategory::Subtitle => "sample.srt",
             };
             let input = format!("{}\\{}", dir, sample);
-            let r = resolve(&c, &input).unwrap();
-            let out = std::process::Command::new("ffmpeg")
-                .args(["-hide_banner", "-nostdin", "-v", "error"])
-                .args(&r.argv)
-                .output()
-                .unwrap();
-            let ok = out.status.success()
-                && r.output_path.as_ref().map(|p| std::fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false)).unwrap_or(false);
-            println!("{} {:?} -> {:?}", if ok { "OK  " } else { "FAIL" }, c.label, r.output_path);
-            if !ok {
-                failed.push(format!("{}: {}", c.label, String::from_utf8_lossy(&out.stderr)));
+            let span = Timespan { start: 1.0, end: Some(2.0) };
+            for span in std::iter::once(None).chain(can_cut(&c).then_some(Some(span))) {
+                let r = resolve_with(&c, &input, None, span).unwrap();
+                let out = std::process::Command::new("ffmpeg")
+                    .args(["-hide_banner", "-nostdin", "-v", "error"])
+                    .args(&r.argv)
+                    .output()
+                    .unwrap();
+                let ok = out.status.success()
+                    && r.output_path.as_ref().map(|p| std::fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false)).unwrap_or(false);
+                let result = if ok { "OK  " } else { "FAIL" };
+                println!("{} {:?} cut={} -> {:?}", result, c.label, span.is_some(), r.output_path);
+                if !ok {
+                    failed.push(format!("{}: {}", c.label, String::from_utf8_lossy(&out.stderr)));
+                }
             }
         }
         assert!(failed.is_empty(), "{}", failed.join("\n"));

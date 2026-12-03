@@ -1,13 +1,13 @@
 import React, { useEffect, useRef, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { Download, ExternalLink, FolderSearch, RefreshCw, RotateCcw } from "lucide-react";
-import { api, AppSettings, FfmpegStatus, InstallLogEvent, UpdateCheckResult } from "../lib/tauri";
+import { api, AppSettings, errorText, FfmpegStatus, InstallState, UpdateCheckResult } from "../lib/tauri";
 import { Button, PageHeader, Row, Section } from "../components/ui";
 
 interface Props {
   status: FfmpegStatus | null; // owned by App so the sidebar dot stays in sync
+  install: InstallState | null; // owned by App so it survives a tab switch
   onRefresh: () => Promise<void>;
   settings: AppSettings;
   onSettingsChange: (s: AppSettings) => Promise<void>;
@@ -15,32 +15,19 @@ interface Props {
 
 const GYAN_URL = "https://www.gyan.dev/ffmpeg/builds/";
 
-export const FfmpegPage: React.FC<Props> = ({ status, onRefresh, settings, onSettingsChange }) => {
+export const FfmpegPage: React.FC<Props> = ({ status, install, onRefresh, settings, onSettingsChange }) => {
   const [checking, setChecking] = useState(false);
   const [update, setUpdate] = useState<UpdateCheckResult | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
-  const [installing, setInstalling] = useState(false);
-  const [logs, setLogs] = useState<string[]>([]);
+  const [startError, setStartError] = useState<string | null>(null);
   const logRef = useRef<HTMLDivElement | null>(null);
-
-  // `onRefresh` is captured once; it's a stable useCallback in App.
-  useEffect(() => {
-    const un = listen<InstallLogEvent>("ffmpeg-install-log", (e) => {
-      setLogs((prev) => [...prev, e.payload.line]);
-      if (e.payload.is_done) {
-        setInstalling(false);
-        onRefresh();
-      }
-    });
-    return () => {
-      un.then((f) => f());
-    };
-  }, [onRefresh]);
+  const installing = install?.running ?? false;
+  const logs = install?.lines ?? [];
 
   // DOM sync (scroll-to-bottom), not state derivation — a legit effect.
   useEffect(() => {
     logRef.current?.scrollTo({ top: logRef.current.scrollHeight });
-  }, [logs]);
+  }, [install]);
 
   const recheck = async () => {
     setChecking(true);
@@ -59,7 +46,7 @@ export const FfmpegPage: React.FC<Props> = ({ status, onRefresh, settings, onSet
         is_git_build: status?.is_git_build ?? false,
         update_available: false,
         status_message: "Failed to check for updates",
-        error: String(e),
+        error: errorText(e),
       });
     } finally {
       setCheckingUpdate(false);
@@ -84,17 +71,24 @@ export const FfmpegPage: React.FC<Props> = ({ status, onRefresh, settings, onSet
   };
 
   const installOrUpdate = async () => {
-    setInstalling(true);
-    setLogs([]);
+    setStartError(null);
     try {
       await api.installOrUpdateFfmpeg(Boolean(status?.installed));
     } catch (e) {
-      setLogs((prev) => [...prev, `Error: ${String(e)}`]);
-      setInstalling(false);
+      setStartError(errorText(e));
     }
   };
 
+  // The old "update available" is stale once WinGet has run.
+  const wasInstalling = useRef(false);
+  useEffect(() => {
+    if (wasInstalling.current && !installing && update) checkUpdate();
+    wasInstalling.current = installing;
+  });
+
   const needsInstallOrUpdate = status && (!status.installed || update?.update_available);
+  // WinGet can only update the copy it installed, not one from elsewhere.
+  const useWinget = status?.winget_available && (!status.installed || status.winget_managed);
 
   return (
     <>
@@ -107,7 +101,7 @@ export const FfmpegPage: React.FC<Props> = ({ status, onRefresh, settings, onSet
           </Button>
         }
       />
-      <div className="flex-1 space-y-5 overflow-y-auto px-6 py-5">
+      <div className="scroll-pane flex-1 space-y-5 px-6 py-5">
         <Section title="Installation">
           <Row label="Status">
             {status === null ? (
@@ -172,19 +166,23 @@ export const FfmpegPage: React.FC<Props> = ({ status, onRefresh, settings, onSet
           )}
           {needsInstallOrUpdate && (
             <div className="px-4 py-3">
-              {status?.winget_available ? (
+              {useWinget ? (
                 <Button variant="primary" icon={<Download className="h-4 w-4" />} onClick={installOrUpdate} disabled={installing}>
                   {installing ? "Running WinGet…" : status?.installed ? "Update with WinGet" : "Install with WinGet"}
                 </Button>
               ) : (
                 <Button variant="primary" icon={<ExternalLink className="h-4 w-4" />} onClick={() => openUrl(GYAN_URL)}>
-                  Download from gyan.dev (WinGet unavailable)
+                  Download from gyan.dev
                 </Button>
               )}
+              {status?.installed && !useWinget && (
+                <p className="mt-2 text-xs text-zinc-500">This ffmpeg wasn't installed through WinGet's Gyan.FFmpeg package, so it has to be replaced by hand.</p>
+              )}
+              {startError && <p className="mt-2 select-text break-words text-xs text-rose-400">{startError}</p>}
             </div>
           )}
           {(installing || logs.length > 0) && (
-            <div ref={logRef} className="h-48 overflow-y-auto bg-zinc-950 px-4 py-3 font-mono text-[11px] text-zinc-300">
+            <div ref={logRef} className="scroll-pane h-48 select-text bg-zinc-950 px-4 py-3 font-mono text-[11px] text-zinc-300">
               {logs.map((line, i) => (
                 <div key={i} className="whitespace-pre-wrap break-all">
                   {line}

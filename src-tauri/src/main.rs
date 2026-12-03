@@ -1,36 +1,51 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod actions;
+mod child_guard;
 mod commands;
 mod context_menu;
 mod ffmpeg;
 mod presets;
 mod settings;
+mod storage;
 mod update;
 
 use actions::{
-    cancel_job, clear_finished_jobs, enqueue_and_run, get_jobs, get_missing_ffmpeg_alert,
-    open_main_window_from_popup, run_command, AppJobQueue,
+    answer_timespan, cancel_job, clear_finished_jobs, get_jobs, get_missing_ffmpeg_alert, get_timespan_prompt, launch_from_cli, on_window_closed,
+    open_main_window_from_popup, quit, run_command, send_toast, show_main, take_pending_tab, AppJobQueue,
 };
 use commands::{
-    add_presets, delete_command, export_commands_md, get_categories, get_commands,
-    import_commands_md, move_command, preview_command, save_command, seed_presets_on_first_run,
+    add_presets, delete_command, export_commands_md, get_categories, get_commands, import_commands_md, move_command,
+    preview_command, save_command, seed_presets_on_first_run, upgrade_presets_on_startup,
 };
 use context_menu::{context_menu_status, set_context_menu_enabled, sync_on_startup};
-use ffmpeg::{check_ffmpeg, install_or_update_ffmpeg};
-use settings::{get_settings, load_settings, set_settings, LaunchMode};
-use std::sync::atomic::Ordering;
+use ffmpeg::{check_ffmpeg, get_install_state, install_or_update_ffmpeg};
+use settings::{get_settings, refresh_start_with_windows, set_settings};
 use std::sync::Arc;
+use storage::protect_store_file;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, WindowEvent,
+    AppHandle, Manager, WindowEvent,
 };
 use update::check_update;
 
-/// Parses `--cmd <command-id> <file1> [file2 ...]` (also `--cmd=<id>`), which is
-/// what the registry entries written by `context_menu.rs` invoke.
-fn parse_cli_args(args: &[String]) -> Option<(String, Vec<String>)> {
+/// Passed by the Windows startup entry: start in the tray, without a window.
+const TRAY_ARG: &str = "--tray";
+
+/// Ask for a start and end time before running.
+pub const TIMESPAN_ARG: &str = "--timespan";
+
+#[derive(Debug, PartialEq)]
+struct CliLaunch {
+    command_id: String,
+    files: Vec<String>,
+    timespan: bool,
+}
+
+/// Parses `--cmd <command-id> [--timespan] <file1> [file2 ...]` (also `--cmd=<id>`),
+/// which is what the registry entries written by `context_menu.rs` invoke.
+fn parse_cli_args(args: &[String]) -> Option<CliLaunch> {
     let mut command_id: Option<String> = None;
     let mut files: Vec<String> = Vec::new();
 
@@ -50,7 +65,11 @@ fn parse_cli_args(args: &[String]) -> Option<(String, Vec<String>)> {
     }
 
     match command_id {
-        Some(id) if !id.is_empty() && !files.is_empty() => Some((id, files)),
+        Some(command_id) if !command_id.is_empty() && !files.is_empty() => Some(CliLaunch {
+            command_id,
+            files,
+            timespan: args.iter().any(|a| a == TIMESPAN_ARG),
+        }),
         _ => None,
     }
 }
@@ -65,19 +84,8 @@ fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
         .tooltip("FFMPEG-Toolkit")
         .show_menu_on_left_click(false)
         .on_menu_event(|app_handle, event| match event.id.as_ref() {
-            "open_main" => {
-                let qs = app_handle.state::<Arc<AppJobQueue>>();
-                qs.main_window_opened_manually
-                    .store(true, Ordering::SeqCst);
-                if let Some(w) = app_handle.get_webview_window("main") {
-                    let _ = w.show();
-                    let _ = w.unminimize();
-                    let _ = w.set_focus();
-                }
-            }
-            "quit_app" => {
-                app_handle.exit(0);
-            }
+            "open_main" => show_main(app_handle, None),
+            "quit_app" => quit(app_handle),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -87,15 +95,7 @@ fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
                 ..
             } = event
             {
-                let app_handle = tray.app_handle();
-                let qs = app_handle.state::<Arc<AppJobQueue>>();
-                qs.main_window_opened_manually
-                    .store(true, Ordering::SeqCst);
-                if let Some(w) = app_handle.get_webview_window("main") {
-                    let _ = w.show();
-                    let _ = w.unminimize();
-                    let _ = w.set_focus();
-                }
+                show_main(tray.app_handle(), None);
             }
         });
 
@@ -108,135 +108,66 @@ fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-fn main() {
-    let job_queue = Arc::new(AppJobQueue::new());
+/// What a launch should do, for the first instance and for forwarded ones.
+/// Explorer starts one process per selected file; `single-instance` forwards
+/// their argv here.
+fn handle_launch(app: &AppHandle, args: &[String]) {
+    if let Some(launch) = parse_cli_args(args) {
+        launch_from_cli(app, launch.command_id, launch.files, launch.timespan);
+    } else if !args.iter().any(|a| a == TRAY_ARG) {
+        show_main(app, None);
+    }
+}
 
+fn main() {
     tauri::Builder::default()
-        .manage(job_queue)
-        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
-            // When user selects multiple files in Explorer and clicks a context menu action,
-            // Windows invokes the command per file. `single-instance` forwards argv here.
-            if let Some((command_id, files)) = parse_cli_args(&argv) {
-                let app_clone = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    let _ = enqueue_and_run(app_clone, command_id, files, true).await;
-                });
-            } else {
-                // Launched normally while already running: bring main window to front
-                let qs = app.state::<Arc<AppJobQueue>>();
-                qs.main_window_opened_manually
-                    .store(true, Ordering::SeqCst);
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.show();
-                    let _ = w.unminimize();
-                    let _ = w.set_focus();
-                }
-            }
-        }))
+        .manage(Arc::new(AppJobQueue::default()))
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| handle_launch(app, &argv)))
         .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
-            let app_handle = app.handle().clone();
+            let app = app.handle();
 
-            // 0. Brand-new install: populate the built-in presets (no-op afterwards).
-            seed_presets_on_first_run(&app_handle);
-
-            // 1. Re-sync the Explorer menu from stored commands: repairs a moved exe
-            //    and wipes legacy `--action` entries. Store plugin is already registered.
-            sync_on_startup(&app_handle);
-
-            // 2. Initialize system tray icon from app.default_window_icon()
-            let _ = setup_system_tray(&app_handle);
-
-            // 3. Intercept window close on popup so it hides instead of destroying the webview,
-            //    and on main window if background jobs are still running.
-            if let Some(popup_win) = app.get_webview_window("popup") {
-                let p_clone = popup_win.clone();
-                let app_for_popup = app_handle.clone();
-                popup_win.on_window_event(move |event| {
-                    if let WindowEvent::CloseRequested { api, .. } = event {
-                        api.prevent_close();
-                        let _ = p_clone.hide();
-                        let qs = app_for_popup.state::<Arc<AppJobQueue>>();
-                        if !qs.worker_running.load(Ordering::SeqCst)
-                            && !qs.main_window_opened_manually.load(Ordering::SeqCst)
-                        {
-                            app_for_popup.exit(0);
-                        }
-                    }
-                });
+            // Before anything opens the store: an unreadable file would count as
+            // empty and be overwritten.
+            if let Some(problem) = app.path().app_data_dir().ok().and_then(|dir| protect_store_file(&dir)) {
+                send_toast(app, "FFMPEG-Toolkit: settings repaired", &problem);
             }
+            // Brand-new install: populate the built-in presets (no-op afterwards).
+            seed_presets_on_first_run(app);
+            upgrade_presets_on_startup(app);
+            sync_on_startup(app);
+            refresh_start_with_windows(app);
 
-            if let Some(main_win) = app.get_webview_window("main") {
-                let m_clone = main_win.clone();
-                let app_for_main = app_handle.clone();
-                main_win.on_window_event(move |event| {
-                    if let WindowEvent::CloseRequested { api, .. } = event {
-                        let qs = app_for_main.state::<Arc<AppJobQueue>>();
-                        if qs.worker_running.load(Ordering::SeqCst) {
-                            // Keep alive in tray while jobs are active
+            let _ = setup_system_tray(app);
+
+            // Closing hides: the webviews are reused for the next launch.
+            for label in ["main", "popup"] {
+                if let Some(window) = app.get_webview_window(label) {
+                    let app = app.clone();
+                    window.on_window_event(move |event| {
+                        if let WindowEvent::CloseRequested { api, .. } = event {
                             api.prevent_close();
-                            let _ = m_clone.hide();
-                        } else {
-                            app_for_main.exit(0);
+                            on_window_closed(&app, label);
                         }
-                    }
-                });
-            }
-
-            // 4. Read launch preference from tauri-plugin-store before showing any window
-            let settings = load_settings(&app_handle);
-            let cli_args: Vec<String> = std::env::args().collect();
-
-            if let Some((command_id, files)) = parse_cli_args(&cli_args) {
-                match settings.launch_mode {
-                    LaunchMode::Popup => {
-                        if let Some(w) = app.get_webview_window("popup") {
-                            let _ = w.show();
-                            let _ = w.set_focus();
-                        }
-                    }
-                    LaunchMode::MainWindow => {
-                        let qs = app.state::<Arc<AppJobQueue>>();
-                        qs.main_window_opened_manually
-                            .store(true, Ordering::SeqCst);
-                        if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.show();
-                            let _ = w.set_focus();
-                        }
-                        let _ = app_handle.emit("navigate-tab", "queue");
-                    }
-                    LaunchMode::Background => {
-                        let qs = app.state::<Arc<AppJobQueue>>();
-                        qs.started_in_background_mode
-                            .store(true, Ordering::SeqCst);
-                        // Do not show any window
-                    }
-                }
-
-                let app_clone = app_handle.clone();
-                tauri::async_runtime::spawn(async move {
-                    let _ = enqueue_and_run(app_clone, command_id, files, true).await;
-                });
-            } else {
-                // Normal launch (no --cmd): show the main window
-                let qs = app.state::<Arc<AppJobQueue>>();
-                qs.main_window_opened_manually
-                    .store(true, Ordering::SeqCst);
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.show();
-                    let _ = w.set_focus();
+                    });
                 }
             }
 
+            let args: Vec<String> = std::env::args().collect();
+            if args.iter().any(|a| a == TRAY_ARG) {
+                app.state::<Arc<AppJobQueue>>().set_resident();
+            }
+            handle_launch(app, &args);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             check_ffmpeg,
             check_update,
             install_or_update_ffmpeg,
+            get_install_state,
             set_context_menu_enabled,
             context_menu_status,
             get_categories,
@@ -249,14 +180,42 @@ fn main() {
             import_commands_md,
             add_presets,
             run_command,
+            get_timespan_prompt,
+            answer_timespan,
             cancel_job,
             get_jobs,
             clear_finished_jobs,
             get_missing_ffmpeg_alert,
             open_main_window_from_popup,
+            take_pending_tab,
             get_settings,
             set_settings,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FFMPEG-Toolkit");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Option<CliLaunch> {
+        let args: Vec<String> = std::iter::once("app.exe").chain(args.iter().copied()).map(String::from).collect();
+        parse_cli_args(&args)
+    }
+
+    #[test]
+    fn cli_args() {
+        let want = |timespan| {
+            Some(CliLaunch { command_id: "id".into(), files: vec![r"C:\a b.mkv".into()], timespan })
+        };
+        assert_eq!(parse(&["--cmd", "id", r"C:\a b.mkv"]), want(false));
+        assert_eq!(parse(&["--cmd=id", r"C:\a b.mkv"]), want(false));
+        assert_eq!(parse(&["--cmd", "id", TIMESPAN_ARG, r"C:\a b.mkv"]), want(true));
+        assert_eq!(parse(&["--cmd", "id"]), None);
+        assert_eq!(parse(&["--cmd"]), None);
+        assert_eq!(parse(&[r"C:\a b.mkv"]), None);
+        assert_eq!(parse(&[TRAY_ARG]), None);
+        assert_eq!(parse(&[]), None);
+    }
 }

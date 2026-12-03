@@ -1,0 +1,41 @@
+# Builds and tests every push and pull request. Never publishes anything.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          cache: npm
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install dependencies
+        shell: pwsh
+        run: npm ci
+
+      - name: Typecheck and build the frontend
+        shell: pwsh
+        run: npm run build
+
+      - name: Test
+        shell: pwsh
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked

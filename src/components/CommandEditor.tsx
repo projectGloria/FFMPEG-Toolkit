@@ -1,7 +1,7 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { AlertTriangle, X } from "lucide-react";
 import { api, CategoryInfo, CommandPreview, CustomCommand, errorText } from "../lib/tauri";
-import { Button, IconButton, inputClass } from "./ui";
+import { Button, Checkbox, focusRing, IconButton, inputClass, Modal } from "./ui";
 
 const PLACEHOLDERS: [string, string][] = [
   ["{input}", "Full path of the right-clicked file"],
@@ -9,6 +9,7 @@ const PLACEHOLDERS: [string, string][] = [
   ["{name}", "File name without extension"],
   ["{dir}", "Folder of the input file"],
   ["{ext}", "Input extension, without the dot"],
+  ["{sub_codec}", "Subtitle codec for MKV output: srt for MP4 text subtitles, otherwise copy"],
 ];
 
 interface Props {
@@ -25,10 +26,19 @@ export const CommandEditor: React.FC<Props> = ({ initial, category, onClose, onS
   const [preview, setPreview] = useState<CommandPreview | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  // Two-step discard: closing with changes only asks; the Discard button closes.
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const dirty = (Object.keys(initial) as (keyof CustomCommand)[]).some((k) => draft[k] !== initial[k]);
+  const requestClose = useCallback(() => {
+    if (dirty) setConfirmDiscard((asking) => !asking);
+    else onClose();
+  }, [dirty, onClose]);
 
   const samplePath = `C:\\Videos\\sample clip.${category.extensions[0] ?? "bin"}`;
-  const set = <K extends keyof CustomCommand>(k: K, v: CustomCommand[K]) =>
+  const set = <K extends keyof CustomCommand>(k: K, v: CustomCommand[K]) => {
+    setConfirmDiscard(false);
     setDraft((d) => ({ ...d, [k]: v }));
+  };
 
   // Debounced live preview. Rust does the resolving so the preview can't drift
   // from what actually runs. `stale` drops out-of-order responses: a slow reply
@@ -47,14 +57,6 @@ export const CommandEditor: React.FC<Props> = ({ initial, category, onClose, onS
     };
   }, [draft, samplePath]);
 
-  // Esc closes. Ref-free: the handler only needs the latest onClose, and the
-  // effect re-subscribes if the parent passes a new one.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
@@ -70,23 +72,21 @@ export const CommandEditor: React.FC<Props> = ({ initial, category, onClose, onS
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-6" onMouseDown={onClose}>
+    <Modal label={initial.id ? "Edit command" : "New command"} onClose={requestClose}>
       <form
         onSubmit={handleSave}
-        // mousedown (not click) on the backdrop, so a text selection that ends outside doesn't close the modal
-        onMouseDown={(e) => e.stopPropagation()}
         className="flex max-h-full w-full max-w-2xl flex-col overflow-hidden rounded-lg border border-zinc-700 bg-zinc-900 shadow-2xl"
       >
         <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-3">
           <h2 className="text-sm font-semibold text-zinc-50">
             {initial.id ? "Edit" : "New"} {category.label.toLowerCase()} command
           </h2>
-          <IconButton type="button" label="Close" onClick={onClose}>
+          <IconButton type="button" label="Close" onClick={requestClose}>
             <X className="h-4 w-4" />
           </IconButton>
         </div>
 
-        <div className="space-y-4 overflow-y-auto px-4 py-4">
+        <div className="scroll-pane space-y-4 px-4 py-4">
           <Field label="Menu text" hint="What you'll see under FFMPEG-Toolkit ▶ in Explorer.">
             <input
               autoFocus
@@ -99,7 +99,7 @@ export const CommandEditor: React.FC<Props> = ({ initial, category, onClose, onS
 
           <Field
             label="Submenu"
-            hint="Optional. Commands with the same submenu get their own right-click entry, “FFMPEG · <submenu> ▶”. Explorer shows at most 16 commands per entry; extras spill into “… (2)”."
+            hint="Optional. Commands with the same submenu get their own right-click entry, “FFMPEG · <submenu> ▶”. Explorer fits 5 video or audio commands per entry (16 for images and subtitles); extras spill into “… (2)”."
           >
             <input
               className={inputClass}
@@ -142,7 +142,7 @@ export const CommandEditor: React.FC<Props> = ({ initial, category, onClose, onS
                   type="button"
                   title={desc}
                   onClick={() => set("args", draft.args ? `${draft.args.trimEnd()} ${token}` : token)}
-                  className="rounded border border-zinc-700 bg-zinc-800 px-1.5 py-0.5 font-mono text-[11px] text-purple-300 hover:border-purple-500"
+                  className={`rounded border border-zinc-700 bg-zinc-800 px-1.5 py-0.5 font-mono text-[11px] text-purple-300 transition-colors hover:border-purple-500 active:bg-zinc-700 ${focusRing}`}
                 >
                   {token}
                 </button>
@@ -172,31 +172,42 @@ export const CommandEditor: React.FC<Props> = ({ initial, category, onClose, onS
           </div>
 
           <label className="flex items-center gap-2 text-[13px] text-zinc-300">
-            <input
-              type="checkbox"
-              checked={draft.enabled}
-              onChange={(e) => set("enabled", e.target.checked)}
-              className="accent-purple-600"
-            />
+            <Checkbox checked={draft.enabled} onChange={(e) => set("enabled", e.target.checked)} />
             Show in the Explorer menu
           </label>
         </div>
 
         <div className="flex items-center justify-between gap-3 border-t border-zinc-800 px-4 py-3">
-          <p className="min-w-0 truncate text-xs text-rose-400">{saveError}</p>
-          <div className="flex shrink-0 gap-2">
-            <Button type="button" variant="ghost" onClick={onClose}>
-              Cancel
-            </Button>
-            {/* Save stays enabled even when the preview errors: the backend
-                validates again and shows the definitive message. */}
-            <Button type="submit" variant="primary" disabled={saving}>
-              {saving ? "Saving…" : "Save command"}
-            </Button>
-          </div>
+          {confirmDiscard ? (
+            <>
+              <p className="min-w-0 text-[13px] text-amber-300">Discard your changes?</p>
+              <div className="flex shrink-0 gap-2">
+                <Button type="button" variant="ghost" autoFocus onClick={() => setConfirmDiscard(false)}>
+                  Keep editing
+                </Button>
+                <Button type="button" variant="danger" onClick={onClose}>
+                  Discard
+                </Button>
+              </div>
+            </>
+          ) : (
+            <>
+              <p className="min-w-0 select-text break-words text-xs text-rose-400">{saveError}</p>
+              <div className="flex shrink-0 gap-2">
+                <Button type="button" variant="ghost" onClick={requestClose}>
+                  Cancel
+                </Button>
+                {/* Save stays enabled even when the preview errors: the backend
+                    validates again and shows the definitive message. */}
+                <Button type="submit" variant="primary" disabled={saving}>
+                  {saving ? "Saving…" : "Save command"}
+                </Button>
+              </div>
+            </>
+          )}
         </div>
       </form>
-    </div>
+    </Modal>
   );
 };
 

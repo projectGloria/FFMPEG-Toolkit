@@ -1,8 +1,8 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { ArrowDown, ArrowUp, Copy, Pencil, Play, Plus, Sparkles, Trash2 } from "lucide-react";
 import { api, CategoryInfo, CustomCommand, errorText, FileCategory } from "../lib/tauri";
-import { Button, IconButton, PageHeader, Toggle } from "../components/ui";
+import { Button, focusRing, IconButton, PageHeader, Toggle } from "../components/ui";
 import { CommandEditor } from "../components/CommandEditor";
 
 // Default extension for a blank command; full presets live in Rust (presets.rs).
@@ -23,13 +23,21 @@ interface Props {
   category: CategoryInfo;
   commands: CustomCommand[]; // already filtered to this category, in menu order
   menuEnabled: boolean;
+  /** Tells App that a draft is open, so it doesn't switch tabs under it. */
+  editorOpen: React.MutableRefObject<boolean>;
   onGoToSettings: () => void;
   onQueued: () => void;
   onNotice: (text: string, error?: boolean) => void;
 }
 
-export const CommandsPage: React.FC<Props> = ({ category, commands, menuEnabled, onGoToSettings, onQueued, onNotice }) => {
+export const CommandsPage: React.FC<Props> = ({ category, commands, menuEnabled, editorOpen, onGoToSettings, onQueued, onNotice }) => {
   const [editing, setEditing] = useState<CustomCommand | null>(null);
+  useEffect(() => {
+    editorOpen.current = editing !== null;
+    return () => {
+      editorOpen.current = false;
+    };
+  }, [editing, editorOpen]);
   // Two-step delete instead of a modal: first click arms, second click deletes.
   const [armedDelete, setArmedDelete] = useState<string | null>(null);
 
@@ -92,7 +100,7 @@ export const CommandsPage: React.FC<Props> = ({ category, commands, menuEnabled,
         }
       />
 
-      <div className="flex-1 overflow-y-auto px-6 py-5">
+      <div className="scroll-pane flex-1 px-6 py-5">
         {!menuEnabled && commands.length > 0 && (
           <div className="mb-4 flex items-center justify-between gap-3 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[13px] text-amber-200">
             The Explorer menu is turned off, so these commands won't appear on right-click yet.
@@ -127,7 +135,10 @@ export const CommandsPage: React.FC<Props> = ({ category, commands, menuEnabled,
                   label={cmd.enabled ? "Shown in Explorer menu" : "Hidden from Explorer menu"}
                   onChange={(enabled) => run(() => api.saveCommand({ ...cmd, enabled }))}
                 />
-                <button className="min-w-0 flex-1 text-left" onClick={() => setEditing(cmd)}>
+                <button
+                  className={`-my-1 min-w-0 flex-1 rounded-md px-2 py-1 text-left transition-colors hover:bg-zinc-800/60 active:bg-zinc-800 ${focusRing}`}
+                  onClick={() => setEditing(cmd)}
+                >
                   <div className={`truncate text-[13px] font-medium ${cmd.enabled ? "text-zinc-100" : "text-zinc-500"}`}>
                     {cmd.label}
                   </div>
@@ -135,7 +146,7 @@ export const CommandsPage: React.FC<Props> = ({ category, commands, menuEnabled,
                     {cmd.group && <span className="text-purple-300">{cmd.group} ▶ </span>}→ {cmd.output_name}.{cmd.output_ext} · {cmd.args.replace(/\s+/g, " ")}
                   </div>
                 </button>
-                <div className="flex shrink-0 items-center gap-0.5 opacity-60 transition-opacity group-hover:opacity-100">
+                <div className="flex shrink-0 items-center gap-0.5 opacity-60 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
                   <IconButton label="Run on files…" onClick={() => handleRunOnFiles(cmd)}>
                     <Play className="h-3.5 w-3.5" />
                   </IconButton>
